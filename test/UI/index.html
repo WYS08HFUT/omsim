@@ -66,9 +66,21 @@
         <div class="board-head-text">
           <div class="eyebrow" id="step-index">Initial state</div>
           <h2 id="step-title">No solution loaded</h2>
-          <div class="step-detail" id="step-detail"></div>
         </div>
-        <div class="board-badges" id="step-badges"></div>
+        <button id="export-mp4" type="button" class="primary" disabled
+                title="Export the full animated board at the selected speed · 1080p · 60 fps">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+               stroke-linecap="round" stroke-linejoin="round" stroke-width="2" aria-hidden="true">
+            <path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>
+          </svg>
+          Export MP4
+        </button>
+      </div>
+      <div class="export-status hidden" id="export-status">
+        <span id="export-note" role="status"></span>
+        <progress id="export-progress" max="100" value="0" aria-label="MP4 export progress"></progress>
+        <button id="export-cancel" type="button">Cancel</button>
+        <a id="export-download" class="hidden" download>Download MP4</a>
       </div>
 
       <div class="board-shell">
@@ -87,7 +99,22 @@
         <div class="coord-readout" id="coord-readout">Hover the grid to read axial coordinates</div>
       </div>
 
+      <div class="action-print" id="action-print" aria-live="polite">
+        <div class="action-print-head">
+          <span class="action-print-label">ACTIONS</span>
+          <div class="board-badges" id="step-badges"></div>
+        </div>
+        <div class="step-detail" id="step-detail"></div>
+      </div>
+
       <div class="playback-controls">
+        <div id="motion-controls" class="motion-controls hidden">
+          <span id="delivery-count"></span>
+          <label class="toggle" title="Skip only cycles with empty grippers and no board changes">
+            <input id="skip-empty" type="checkbox"> Skip empty travel
+          </label>
+          <button id="next-move" type="button" title="Play the next atom movement, including adjacent pickup and release">Next atom move</button>
+        </div>
         <div class="btn-row">
           <button id="prev-btn" type="button" title="Previous cycle (←)">◀ Prev</button>
           <button id="play-btn" type="button" class="primary" title="Play / Pause (Space)">▶ Play</button>
@@ -147,7 +174,33 @@
         </div>
         <div class="transition-strip" id="transition-strip"></div>
       </section>
+    </aside>
+  </main>
 
+  <section class="dashboard">
+    <section class="card panel gantt-card">
+      <div class="section-head small-head gantt-head">
+        <h2>Arm schedule <span class="muted">(Gantt)</span></h2>
+        <div class="gantt-legend" id="gantt-legend">
+          <span class="gantt-legend-item"><i style="background:#38bdf8"></i>Rotate</span>
+          <span class="gantt-legend-item"><i style="background:#f5b942"></i>Grab</span>
+          <span class="gantt-legend-item"><i style="background:#34d399"></i>Release</span>
+          <span class="gantt-legend-item"><i style="background:#b388ff"></i>Pivot</span>
+          <span class="gantt-legend-item"><i style="background:#fb923c"></i>Piston</span>
+          <span class="gantt-legend-item"><i style="background:#2dd4bf"></i>Track</span>
+        </div>
+        <span class="muted gantt-readout" id="gantt-readout">Click or drag to seek</span>
+      </div>
+      <div class="gantt-scroll" id="gantt-scroll">
+        <div class="gantt-stage" id="gantt-stage">
+          <canvas id="gantt-canvas"></canvas>
+          <div class="gantt-playhead" id="gantt-playhead"></div>
+          <div class="gantt-hover" id="gantt-hover"></div>
+        </div>
+      </div>
+    </section>
+
+    <div class="dashboard-columns">
       <section class="card panel steps-panel">
         <div class="section-head small-head">
           <h2 id="steps-heading">Solution parts</h2>
@@ -163,8 +216,8 @@
         </div>
         <div id="optimizer-panels" class="optimizer-panels"></div>
       </section>
-    </aside>
-  </main>
+    </div>
+  </section>
 
   <footer class="footer muted">
     Official <code>.puzzle</code> / <code>.solution</code> visualizer for <code>omsim/test/solution</code> (non-production puzzles).

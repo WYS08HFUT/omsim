@@ -11,11 +11,17 @@
  */
 
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { pipeline } from "node:stream/promises";
 import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import process from "node:process";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import "./molecule.js";
+import "./solution.js";
+import { exportVideo } from "./video.mjs";
 
 const APP_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -36,9 +42,9 @@ function findOmsimRoot() {
 const OMSIM_ROOT = findOmsimRoot();
 const PUZZLE_ROOT = path.resolve(OMSIM_ROOT, "test/puzzle");
 const SOLUTION_ROOT = path.resolve(OMSIM_ROOT, "test/solution");
+const TRACE_BIN = path.join(OMSIM_ROOT, "omsim-trace");
+const traceCache = new Map();
 
-await import(pathToFileURL(path.join(APP_DIR, "molecule.js")).href);
-await import(pathToFileURL(path.join(APP_DIR, "solution.js")).href);
 const OMVisual = globalThis.OMVisual;
 const OMSolution = globalThis.OMSolution;
 
@@ -210,6 +216,152 @@ function listNonProductionSolutions() {
   return results;
 }
 
+// --------------------------------------------------------------- trace
+function runTraceProcess(puzzlePath, solutionPath, maxFrames = 1200, startCycle = null, signal) {
+  return new Promise((resolve, reject) => {
+    if (!fs.existsSync(TRACE_BIN)) {
+      reject(new Error("omsim-trace helper not found; run `make omsim-trace` in the omsim root"));
+      return;
+    }
+    const args = [puzzlePath, solutionPath, String(maxFrames)];
+    if (startCycle != null) {
+      const start = Number(startCycle);
+      if (!Number.isSafeInteger(start) || start < 0) throw new Error("invalid start_cycle");
+      args.push(String(start));
+    }
+    const child = spawn(TRACE_BIN, args, { signal, stdio: ["ignore", "pipe", "pipe"] });
+    const outChunks = [];
+    const errChunks = [];
+    child.stdout.on("data", (d) => outChunks.push(d));
+    child.stderr.on("data", (d) => errChunks.push(d));
+    child.on("error", (err) => reject(err));
+    child.on("close", (code) => {
+      if (code !== 0) {
+        reject(new Error(`omsim-trace exited with code ${code}: ${Buffer.concat(errChunks).toString("utf8").trim()}`));
+        return;
+      }
+      resolve(Buffer.concat(outChunks).toString("utf8"));
+    });
+  });
+}
+
+async function getTraceForPaths(puzzlePath, solutionPath, maxFrames, startCycle) {
+  const key = [solutionPath, puzzlePath, maxFrames, startCycle].join("|");
+  if (traceCache.has(key)) return traceCache.get(key);
+  const json = await runTraceProcess(puzzlePath, solutionPath, maxFrames, startCycle);
+  // A single long solution can span many windows.
+  if (traceCache.size >= 8) traceCache.delete(traceCache.keys().next().value);
+  traceCache.set(key, json);
+  return json;
+}
+
+function readRequestBody(req, limitBytes = 32 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on("data", (chunk) => {
+      total += chunk.length;
+      if (total > limitBytes) {
+        reject(new Error("request body too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+// The same input selection is used by playback and video export. Uploaded
+// files stay in the request's private directory, never in the solution library.
+function resolveInput(name, root, active) {
+  if (!name && !active) throw new Error("Missing file path");
+  const file = path.resolve(root, name || active);
+  if (file !== active && !fs.realpathSync(file).startsWith(fs.realpathSync(root) + path.sep)) {
+    throw new Error("File outside the library");
+  }
+  return file;
+}
+
+function inputFiles(body, dir, active, explicitPuzzle) {
+  let solutionPath, puzzlePath;
+  if (body.solution_bytes_base64) {
+    solutionPath = path.join(dir, "upload.solution");
+    fs.writeFileSync(solutionPath, Buffer.from(body.solution_bytes_base64, "base64"));
+  } else {
+    if (!body.path) throw new Error("Missing solution");
+    solutionPath = resolveInput(body.path, SOLUTION_ROOT, active?.solution_path);
+  }
+  if (body.puzzle_bytes_base64) {
+    puzzlePath = path.join(dir, "upload.puzzle");
+    fs.writeFileSync(puzzlePath, Buffer.from(body.puzzle_bytes_base64, "base64"));
+  } else if (body.puzzle_path) {
+    puzzlePath = resolveInput(body.puzzle_path, PUZZLE_ROOT, active?.puzzle_path || explicitPuzzle);
+  } else {
+    const solution = OMSolution.parseSolutionBytes(fs.readFileSync(solutionPath));
+    puzzlePath = findPuzzlePathForStem(solution.puzzle, explicitPuzzle);
+    if (!puzzlePath) throw new Error("Missing matching puzzle");
+  }
+  return { solutionPath, puzzlePath };
+}
+
+let exporting = false;
+const downloads = new Map();
+
+async function handleExport(req, res, active, explicitPuzzle) {
+  if (!req.headers["content-type"]?.startsWith("application/json")) {
+    return sendJson(res, 415, { error: "Expected a JSON export request" });
+  }
+  if (exporting) return sendJson(res, 409, { error: "An MP4 export is already running." });
+  exporting = true;
+  const controller = new AbortController();
+  res.on("close", () => { if (!res.writableEnded) controller.abort(); });
+  let dir;
+  const update = value => res.write(JSON.stringify(value) + "\n");
+  try {
+    const body = JSON.parse(await readRequestBody(req));
+    if (!Number.isInteger(body.speed) || body.speed < 1 || body.speed > 6) throw new Error("Invalid playback speed");
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "omsim-video-"));
+    const { solutionPath, puzzlePath } = inputFiles(body, dir, active, explicitPuzzle);
+    const solution = OMSolution.parseSolutionBytes(fs.readFileSync(solutionPath));
+    const puzzle = OMVisual.parsePuzzleBytes(fs.readFileSync(puzzlePath));
+    if (OMSolution.isProduction(solution, puzzle)) throw new Error("Production puzzles are unsupported.");
+    const scene = OMSolution.buildScene(solution, puzzle);
+    if (!scene.totalCycles) throw new Error("This solution has no cycles to export.");
+    res.writeHead(200, { "Content-Type": "application/x-ndjson", "Cache-Control": "no-store" });
+    update({ progress: 0 });
+    const { signal } = controller;
+    scene.trace = JSON.parse(await runTraceProcess(puzzlePath, solutionPath, scene.totalCycles, 0, signal));
+    await exportVideo(scene, dir, body.speed, signal, progress => update({ progress }));
+    signal.throwIfAborted();
+    // Let the browser download directly to disk, even for very long runs.
+    const url = "/api/export/" + randomUUID();
+    const folder = dir;
+    const file = path.join(folder, "video.mp4");
+    const size = fs.statSync(file).size;
+    for (const entry of fs.readdirSync(folder)) {
+      if (entry !== "video.mp4") fs.unlinkSync(path.join(folder, entry));
+    }
+    downloads.set(url, { file, size });
+    setTimeout(() => {
+      downloads.delete(url);
+      fs.rm(folder, { recursive: true, force: true }, () => {});
+    }, 15 * 60 * 1000).unref();
+    dir = null;
+    update({ url });
+  } catch (err) {
+    if (!res.destroyed) {
+      if (res.headersSent) update({ error: err.message });
+      else sendJson(res, 400, { error: err.message });
+    }
+  } finally {
+    if (dir) fs.rm(dir, { recursive: true, force: true }, () => {});
+    if (!res.writableEnded) res.end();
+    exporting = false;
+  }
+}
+
 // ------------------------------------------------------------- static assets
 function readAssets() {
   return {
@@ -357,12 +509,8 @@ function main() {
     "/app.js": ["text/javascript; charset=utf-8", assets.appJs],
   };
 
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
     const headOnly = req.method === "HEAD";
-    if (req.method !== "GET" && !headOnly) {
-      send(res, 405, "text/plain; charset=utf-8", "Method not allowed");
-      return;
-    }
     let url;
     try {
       url = new URL(req.url, "http://localhost");
@@ -371,6 +519,41 @@ function main() {
       return;
     }
     const pathname = url.pathname;
+    if (req.method === "POST" && pathname === "/api/export") {
+      return handleExport(req, res, data, opts.puzzle);
+    }
+    if (req.method === "POST" && pathname === "/api/trace") {
+      let tmpDir = null;
+      try {
+        const body = JSON.parse(await readRequestBody(req));
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omsim-trace-"));
+        const { solutionPath, puzzlePath } = inputFiles(body, tmpDir, data, opts.puzzle);
+        const maxFrames = Number(body.max_frames) || 1200;
+        const json = await runTraceProcess(puzzlePath, solutionPath, maxFrames, body.start_cycle);
+        send(res, 200, "application/json; charset=utf-8", json, headOnly);
+      } catch (err) {
+        sendJson(res, 500, { error: err.message }, false);
+      } finally {
+        if (tmpDir) {
+          try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+      }
+      return;
+    }
+    if (req.method !== "GET" && !headOnly) {
+      send(res, 405, "text/plain; charset=utf-8", "Method not allowed");
+      return;
+    }
+    if (downloads.has(pathname)) {
+      const { file, size } = downloads.get(pathname);
+      res.writeHead(200, {
+        "Content-Type": "video/mp4", "Content-Length": size,
+        "Cache-Control": "no-store", "Content-Disposition": "attachment",
+      });
+      if (headOnly) res.end();
+      else await pipeline(fs.createReadStream(file), res).catch(() => res.destroy());
+      return;
+    }
     if (pathname === "/favicon.ico") {
       res.writeHead(204);
       res.end();
@@ -378,6 +561,19 @@ function main() {
     }
     if (pathname === "/payload.json") {
       send(res, data ? 200 : 404, "application/json; charset=utf-8", jsonBody, headOnly);
+      return;
+    }
+    if (pathname === "/api/trace") {
+      try {
+        const rawPath = url.searchParams.get("path");
+        const target = resolveInput(rawPath, SOLUTION_ROOT, data?.solution_path);
+        const payload = loadSolutionPayload(target, opts.puzzle);
+        const maxFrames = Number(url.searchParams.get("max_frames")) || 1200;
+        const json = await getTraceForPaths(payload.puzzle_path, target, maxFrames, url.searchParams.get("start_cycle"));
+        send(res, 200, "application/json; charset=utf-8", json, headOnly);
+      } catch (err) {
+        sendJson(res, 400, { error: err.message }, headOnly);
+      }
       return;
     }
     if (pathname === "/api/solutions") {
@@ -438,6 +634,11 @@ function main() {
     if (!opts.noBrowser) openBrowser(url);
   });
 
+  process.on("exit", () => {
+    for (const { file } of downloads.values()) {
+      try { fs.rmSync(path.dirname(file), { recursive: true, force: true }); } catch { /* already removed */ }
+    }
+  });
   process.on("SIGINT", () => {
     console.log("\nStopping visualizer...");
     server.close(() => process.exit(0));

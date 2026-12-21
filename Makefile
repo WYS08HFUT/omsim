@@ -26,8 +26,11 @@ libverify.wasm: $(HEADER) $(SOURCE) Makefile
 run-tests: $(HEADER) $(SOURCE) Makefile run-tests.c
 	$(CC) $(CFLAGS) -g -D_DEFAULT_SOURCE -o $@ $(SOURCE) run-tests.c $(LDLIBS)
 
+omsim-trace: $(HEADER) $(SOURCE) Makefile trace.c
+	$(CC) $(CFLAGS) -g -D_DEFAULT_SOURCE -o $@ $(SOURCE) trace.c $(LDLIBS)
+
 llvm-fuzz: $(HEADER) $(SOURCE) Makefile llvm-fuzz.c
 	$(LLVMCC) $(CFLAGS) -g -fsanitize=fuzzer,address -o $@ llvm-fuzz.c $(SOURCE) $(LDLIBS)
 
 clean:
-	-rm -f omsim libverify.so libverify.dll libverify.wasm run-tests llvm-fuzz
+	-rm -f omsim omsim-trace libverify.so libverify.dll libverify.wasm run-tests llvm-fuzz

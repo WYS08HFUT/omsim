@@ -2,6 +2,7 @@
 # omsim build outputs (Makefile)
 # ---------------------------------------------------------------------------
 /omsim
+/omsim-trace
 /libverify.so
 /libverify.dll
 /libverify.wasm
@@ -56,3 +57,6 @@ Thumbs.db
 *~
 .vscode/
 .idea/
+
+.aws/
+.codex/

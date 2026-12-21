@@ -16,7 +16,7 @@
   const V = global.OMVisual;
   const SVG_NS = "http://www.w3.org/2000/svg";
 
-  function svgEl(tag, attrs) {
+  function browserElement(tag, attrs) {
     const el = document.createElementNS(SVG_NS, tag);
     if (attrs) {
       for (const [k, v] of Object.entries(attrs)) {
@@ -35,10 +35,17 @@
     return "rgba(" + r + "," + g + "," + b + "," + alpha + ")";
   }
 
-  function makeLayer(parent, cls) {
-    const g = svgEl("g", { class: cls });
-    parent.appendChild(g);
-    return g;
+  function clamp01(x) { return Math.max(0, Math.min(1, x)); }
+
+  const TRACE_TYPE_NAMES = [
+    null, "salt", "air", "earth", "fire", "water", "quicksilver", "gold",
+    "silver", "copper", "iron", "tin", "lead", "vitae", "mors",
+    "repeating-placeholder", "quintessence",
+  ];
+
+  function traceAtomMeta(typeCode) {
+    const name = TRACE_TYPE_NAMES[typeCode] || "salt";
+    return V.atomMeta(name);
   }
 
   function clearEl(el) {
@@ -64,7 +71,162 @@
     return [text.slice(0, mid), text.slice(mid)];
   }
 
-  function createRenderer(container) {
+  function buildTraceEdges(atoms, disjoint) {
+    const posMap = new Map();
+    atoms.forEach((a, i) => posMap.set(a.u + "," + a.v, i));
+    const edges = [];
+    const seen = new Set();
+    for (let i = 0; i < atoms.length; i++) {
+      const a = atoms[i];
+      for (let d = 0; d < 6; d++) {
+        const types = [];
+        if (a.bonds & (1 << d)) types.push("normal");
+        if (a.bonds & (1 << (6 + d))) types.push("triplex_R");
+        if (a.bonds & (1 << (12 + d))) types.push("triplex_Y");
+        if (a.bonds & (1 << (18 + d))) types.push("triplex_K");
+        if (!types.length) continue;
+        const dir = V.DIRECTIONS[d];
+        const j = posMap.get((a.u + dir.u) + "," + (a.v + dir.v));
+        if (j == null) continue;
+        const key = i < j ? i + ":" + j : j + ":" + i;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        edges.push({ a: i, b: j, types });
+      }
+    }
+    for (const d of disjoint || []) {
+      if (!Array.isArray(d) || d.length < 4) continue;
+      const i = posMap.get(d[0] + "," + d[1]);
+      const j = posMap.get(d[2] + "," + d[3]);
+      if (i == null || j == null || i === j) continue;
+      const key = i < j ? i + ":" + j : j + ":" + i;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      edges.push({ a: i, b: j, types: ["disjoint"] });
+    }
+    return edges;
+  }
+
+  function traceAtom([u, v, typeCode, bonds]) {
+    return { u, v, typeCode, bonds };
+  }
+
+  // Use exact cells only. Multiple entries can occupy one cell in overlap
+  // solutions, so prefer the original element and consume each index once.
+  function cellLookup(atoms) {
+    const cells = new Map();
+    atoms.forEach((atom, i) => {
+      const key = V.cellKey(atom);
+      if (!cells.has(key)) cells.set(key, []);
+      cells.get(key).push(i);
+    });
+    return (cell, typeCode) => {
+      const list = cells.get(V.cellKey(cell));
+      if (!list || !list.length) return -1;
+      const j = list.findIndex((i) => atoms[i].typeCode === typeCode);
+      return list.splice(Math.max(0, j), 1)[0];
+    };
+  }
+
+  function motionPosition(move, end, t) {
+    // Like collision.c, work backwards from the pre-glyph destination.
+    // Rotation centers are the base for a swing and the held atom for a pivot.
+    if (move.rotation) {
+      const center = { u: move.center[0], v: move.center[1] };
+      const offset = V.rotateOffset(V.axialSub(end, center), (t - 1) * move.rotation);
+      return V.axialAdd(center, offset);
+    }
+    return { u: end.u + (t - 1) * move.delta[0], v: end.v + (t - 1) * move.delta[1] };
+  }
+
+  function buildTraceTransition(prev, next) {
+    const before = prev.atoms.map(traceAtom);
+    const paths = before.map((from) => ({ from }));
+    const edges = new Map();
+    function addEdges(atoms, disjoint, ids, field) {
+      for (const e of buildTraceEdges(atoms, disjoint)) {
+        const a = ids ? ids[e.a] : e.a, b = ids ? ids[e.b] : e.b;
+        const idA = Math.min(a, b), idB = Math.max(a, b);
+        const key = idA + "|" + idB;
+        if (!edges.has(key)) edges.set(key, { idA, idB });
+        edges.get(key)[field] = e.types;
+      }
+    }
+    addEdges(before, prev.disjoint, null, "prevTypes");
+    if (!next || next.cycle !== prev.cycle + 1 || !Array.isArray(next.moves)) {
+      return { prev, next, paths, edges: [...edges.values()], canAnimate: false };
+    }
+
+    const after = next.atoms.map(traceAtom);
+    const takeSource = cellLookup(before);
+    const takeTarget = cellLookup(after);
+    const ids = new Array(after.length);
+    function pair(i, target) {
+      const j = takeTarget(target, target.typeCode);
+      if (j < 0) return;
+      ids[j] = i;
+      paths[i].to = after[j];
+    }
+
+    // Reserve all moving atoms first, including a moving input that gets
+    // replaced with an identical atom in the very same cycle.
+    for (const move of next.moves) {
+      const moving = move.atoms.map(traceAtom);
+      const movingIds = [];
+      for (const end of moving) {
+        const origin = motionPosition(move, end, 0);
+        let i = takeSource(origin, end.typeCode);
+        if (i < 0) i = paths.push({}) - 1; // created before the motion phase
+        Object.assign(paths[i], { move, origin, end });
+        movingIds.push(i);
+        pair(i, end);
+      }
+      if (moving.length > 1) addEdges(moving, null, movingIds, "movingTypes");
+    }
+    before.forEach((atom, i) => {
+      if (!paths[i].move) pair(i, atom);
+    });
+    after.forEach((to, j) => {
+      if (ids[j] == null) ids[j] = paths.push({ to }) - 1;
+    });
+    addEdges(after, next.disjoint, ids, "nextTypes");
+    return { prev, next, paths, edges: [...edges.values()], canAnimate: true };
+  }
+
+  // Refill the input only once the carried atom is clear of it.
+  function arrivalFade(t) { return clamp01(5 * t - 4); }
+
+  function sampleTraceAtoms(transition, t) {
+    if (!transition.canAnimate) t = 0;
+    return transition.paths.map(({ from, to, move, origin, end }) => {
+      if (t === 0) return { ...(from || origin || to), opacity: from ? 1 : 0 };
+      const pos = move ? motionPosition(move, end, t) : (from || to);
+      const movingType = (end || from || to).typeCode;
+      const converted = to && movingType !== to.typeCode && t >= (move ? 0.8 : 0.5);
+      let status = converted ? "converted" : null;
+      let opacity = 1;
+      if (!from && !move) {
+        status = "generated";
+        opacity = arrivalFade(t);
+      } else if (!to) {
+        status = "consumed";
+        opacity = move ? 1 - arrivalFade(t) : 1 - clamp01(t * 5);
+      }
+      return {
+        u: pos.u, v: pos.v, origin, opacity, status,
+        typeCode: converted ? to.typeCode : movingType,
+      };
+    });
+  }
+
+  // The video exporter supplies a lightweight SVG writer instead of a browser DOM.
+  function createRenderer(container, svgEl = browserElement) {
+    function makeLayer(parent, cls) {
+      const g = svgEl("g", { class: cls });
+      parent.appendChild(g);
+      return g;
+    }
+
     const svg = svgEl("svg", {
       class: "board-svg",
       role: "img",
@@ -496,6 +658,230 @@
       renderSolution(frameIndex, t);
     }
 
+    function findTraceFrameIndex(frames, cycle) {
+      let lo = 0, hi = frames.length - 1, best = 0;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (frames[mid].cycle <= cycle) { best = mid; lo = mid + 1; }
+        else hi = mid - 1;
+      }
+      return best;
+    }
+
+    function traceSceneCellSets(scene) {
+      if (scene._traceCellSets) return scene._traceCellSets;
+      const inputCells = new Set();
+      const outputCells = new Set();
+      const glyphCells = new Set();
+      for (const z of scene.inputZones || []) {
+        for (const a of z.atoms) inputCells.add(a.cell.u + "," + a.cell.v);
+      }
+      for (const z of scene.outputZones || []) {
+        for (const a of z.atoms) outputCells.add(a.cell.u + "," + a.cell.v);
+      }
+      for (const st of scene.stations || []) {
+        for (const c of st.cells) glyphCells.add(c.u + "," + c.v);
+      }
+      scene._traceCellSets = { inputCells, outputCells, glyphCells };
+      return scene._traceCellSets;
+    }
+
+    function drawTraceAtom(svgParent, a, H, options, status) {
+      const meta = traceAtomMeta(a.typeCode);
+      const p = V.axialToPixel(a.u, a.v, H);
+      const r = H * 0.42;
+      const g = svgEl("g", { class: "trace-atom" + (status ? " trace-" + status : ""), opacity: a.opacity });
+      const ringColor = status === "generated" ? "#5eead4"
+        : status === "converted" ? "#f5b942"
+        : status === "delivered" ? "#fbbf24"
+        : status === "consumed" ? "#fb7185"
+        : "rgba(255,255,255,0.78)";
+      if (status) {
+        g.appendChild(svgEl("circle", {
+          cx: p.x, cy: p.y, r: r + 3.5,
+          fill: "none", stroke: ringColor, "stroke-width": 2.4,
+          "stroke-opacity": 0.9,
+        }));
+        g.appendChild(svgEl("circle", {
+          cx: p.x, cy: p.y, r: r + 6.5,
+          fill: "none", stroke: ringColor, "stroke-width": 1.4,
+          "stroke-opacity": 0.45, "stroke-dasharray": "3 4",
+        }));
+      }
+      g.appendChild(svgEl("circle", {
+        cx: p.x, cy: p.y, r,
+        fill: meta.color,
+        stroke: status ? ringColor : "rgba(255,255,255,0.75)",
+        "stroke-width": status ? 2.2 : 1.6,
+      }));
+      const sym = svgEl("text", {
+        x: p.x, y: p.y + r * 0.34,
+        "text-anchor": "middle",
+        fill: meta.text,
+        "font-size": r * 0.86,
+        "font-weight": 800,
+        "font-family": "ui-sans-serif, system-ui, sans-serif",
+        "pointer-events": "none",
+      });
+      sym.textContent = meta.symbol;
+      g.appendChild(sym);
+      if (options.showLabels) {
+        const name = svgEl("text", {
+          x: p.x, y: p.y + r + H * 0.24,
+          "text-anchor": "middle",
+          fill: "#d1def5",
+          "font-size": Math.max(7, H * 0.19),
+          "font-weight": 600,
+          "font-family": "ui-sans-serif, system-ui, sans-serif",
+          "paint-order": "stroke",
+          stroke: "#070c18",
+          "stroke-width": 2.6,
+          "pointer-events": "none",
+        });
+        name.textContent = meta.name;
+        g.appendChild(name);
+      }
+      const title = svgEl("title");
+      title.textContent = `${meta.name} @ (${a.u.toFixed(2)}, ${a.v.toFixed(2)})` +
+        (status ? ` · ${status}` : "");
+      g.appendChild(title);
+      svgParent.appendChild(g);
+    }
+
+    // The topology and motion groups are constant throughout one instruction.
+    let transition = null;
+    function renderTrace(cycleIndex, t) {
+      const trace = scene.trace;
+      if (!trace || !trace.frames.length) return;
+      const H = scene.hexSize;
+      const frames = trace.frames;
+      const i = findTraceFrameIndex(frames, cycleIndex);
+      const prev = frames[i];
+      const next = frames[i + 1];
+      if (!transition || transition.prev !== prev || transition.next !== next) {
+        transition = buildTraceTransition(prev, next);
+      }
+      // Never blend across missing instructions, even for a sampled trace.
+      const progress = transition.canAnimate && prev.cycle === cycleIndex ? clamp01(t || 0) : 0;
+      const cells = traceSceneCellSets(scene);
+      const atomStates = sampleTraceAtoms(transition, progress);
+      for (const a of atomStates) {
+        if (a.status === "generated" && !cells.inputCells.has(V.cellKey(a)) && cells.glyphCells.has(V.cellKey(a))) {
+          a.status = "produced";
+        } else if (a.status === "consumed" && cells.outputCells.has(V.cellKey(a))) {
+          a.status = "delivered";
+        }
+        if (options.showHistory && a.origin && V.axialDistance(a.origin, a) > 0.01) {
+          const p1 = V.cellToPixel(a.origin, H);
+          const p2 = V.cellToPixel(a, H);
+          historyLayer.appendChild(svgEl("line", {
+            x1: p1.x.toFixed(1), y1: p1.y.toFixed(1),
+            x2: p2.x.toFixed(1), y2: p2.y.toFixed(1),
+            stroke: traceAtomMeta(a.typeCode).color,
+            "stroke-width": 2, "stroke-opacity": 0.20, "stroke-linecap": "round",
+          }));
+        }
+      }
+
+      // Keep persistent bonds solid. A new bond must not stretch between
+      // molecules that are still travelling towards one another.
+      for (const e of transition.edges) {
+        const a = atomStates[e.idA], b = atomStates[e.idB];
+        const movingTypes = progress > 0 && progress < 1 && e.movingTypes;
+        const types = movingTypes || (progress >= 0.8 && e.nextTypes) || e.prevTypes || e.nextTypes;
+        if (!types) continue;
+        let opacity = Math.min(a.opacity, b.opacity);
+        if (!movingTypes && !e.prevTypes) opacity *= arrivalFade(progress);
+        if (!movingTypes && !e.nextTypes) opacity *= 1 - clamp01(progress * 5);
+        if (opacity <= 0.02) continue;
+        const p1 = V.axialToPixel(a.u, a.v, H);
+        const p2 = V.axialToPixel(b.u, b.v, H);
+        const dx = p2.x - p1.x;
+        const dy = p2.y - p1.y;
+        const dist = Math.max(Math.hypot(dx, dy), 0.001);
+        const nx = -dy / dist;
+        const ny = dx / dist;
+        types.forEach((type, idx) => {
+          const isDisjoint = type === "disjoint";
+          const style = isDisjoint
+            ? { color: "#9fb3d4", width: 1.5, dash: "4 4" }
+            : (V.BOND_STYLE[type] || V.BOND_STYLE.normal);
+          const offset = isDisjoint ? 0 : (idx - (types.length - 1) / 2) * 4.0;
+          const line = svgEl("line", {
+            x1: (p1.x + nx * offset).toFixed(2),
+            y1: (p1.y + ny * offset).toFixed(2),
+            x2: (p2.x + nx * offset).toFixed(2),
+            y2: (p2.y + ny * offset).toFixed(2),
+            stroke: style.color,
+            "stroke-width": style.width,
+            "stroke-linecap": "round",
+            "stroke-dasharray": style.dash || "",
+            opacity: Math.max(0.02, Math.min(1, opacity)) * (isDisjoint ? 0.55 : 0.95),
+          });
+          bondLayer.appendChild(line);
+        });
+      }
+
+      // Atoms.
+      for (const a of atomStates) {
+        if (a.opacity <= 0.02) continue;
+        drawTraceAtom(atomLayer, a, H, options, a.status);
+      }
+
+      // Converted atoms on glyph cells briefly activate the glyph station.
+      const convertedCells = new Set();
+      for (const a of atomStates) {
+        if (a.status === "converted") convertedCells.add(Math.round(a.u) + "," + Math.round(a.v));
+      }
+      if (convertedCells.size) {
+        for (const st of scene.stations || []) {
+          if (st.cells.some((c) => convertedCells.has(c.u + "," + c.v))) {
+            const g = stationGroups.get(st.id);
+            if (g) g.classList.add("active");
+          }
+        }
+      }
+
+      // Delivery highlight on output zone when an output event just happened.
+      const outputs = trace.outputs || [];
+      if (outputs.length) {
+        const curCycle = cycleIndex + progress;
+        const delivered = outputs.filter((ev) => ev.cycle <= curCycle && curCycle - ev.cycle < 0.75);
+        if (delivered.length) {
+          for (const z of scene.outputZones || []) {
+            if (!delivered.some((ev) => ev.index === z.index)) continue;
+            let cx = 0, cy = 0;
+            for (const atom of z.atoms) {
+              const p = V.axialToPixel(atom.cell.u, atom.cell.v, H);
+              cx += p.x; cy += p.y;
+              atomLayer.appendChild(svgEl("path", {
+                d: V.hexPathD(p.x, p.y, H * 0.90),
+                fill: "rgba(245,185,66,0.13)",
+                stroke: "#fbbf24",
+                "stroke-width": 2.4,
+                "stroke-dasharray": "6 4",
+                opacity: 0.9,
+              }));
+            }
+            const n = z.atoms.length || 1;
+            const label = svgEl("text", {
+              x: cx / n, y: cy / n - H * 1.05,
+              "text-anchor": "middle",
+              fill: "#fde68a",
+              "font-size": 12,
+              "font-weight": 800,
+              "paint-order": "stroke",
+              stroke: "#3a2400",
+              "stroke-width": 4,
+              "font-family": "ui-sans-serif, system-ui, sans-serif",
+            });
+            label.textContent = "DELIVERED";
+            atomLayer.appendChild(label);
+          }
+        }
+      }
+    }
+
     function renderSolution(cycleIndex, t) {
       const OMSol = global.OMSolution;
       coordLayer.classList.toggle("hidden", !options.showCoords);
@@ -513,8 +899,9 @@
       if (!OMSol) return;
       const H = scene.hexSize;
 
+      const states = OMSol.getArmRenderStates(scene, cycleIndex, t);
       if (options.showHistory) {
-        const segs = OMSol.getArmHistorySegments(scene, cycleIndex, t, 6);
+        const segs = OMSol.getArmHistorySegments(scene, cycleIndex, t, 6, states);
         for (const seg of segs) {
           historyLayer.appendChild(svgEl("line", {
             x1: seg.x1.toFixed(1), y1: seg.y1.toFixed(1),
@@ -528,7 +915,10 @@
         }
       }
 
-      const states = OMSol.getArmRenderStates(scene, cycleIndex, t);
+      renderTrace(cycleIndex, t);
+
+      const hasTrace = !!scene.trace?.frames.length;
+      sceneRoot.classList.toggle("trace-on", hasTrace);
       for (const st of states) {
         const arm = st.arm;
         const basePx = st.basePx;
@@ -545,11 +935,12 @@
         if (arm.isWheel) {
           for (const w of st.wheelAtoms) {
             g.appendChild(svgEl("line", {
-              x1: basePx.x, y1: basePx.y, x2: w.x, y2: w.y,
+              x1: basePx.x, y1: basePx.y,
+              x2: basePx.x + 0.72 * (w.x - basePx.x), y2: basePx.y + 0.72 * (w.y - basePx.y),
               stroke: arm.color, "stroke-width": 2, "stroke-opacity": 0.35,
             }));
           }
-          for (const w of st.wheelAtoms) {
+          for (const w of hasTrace ? [] : st.wheelAtoms) {
             const meta = V.atomMeta(w.type);
             const r = H * 0.34;
             g.appendChild(svgEl("circle", {
@@ -571,30 +962,41 @@
             g.appendChild(sym);
           }
         } else {
-          for (const hand of st.grabbers) {
+          for (const [index, hand] of st.grabbers.entries()) {
+            // Stop the shaft at the rim. Closing the jaws around the atom keeps
+            // its center and element symbol visible even while it is carried.
+            const angle = Math.atan2(hand.y - basePx.y, hand.x - basePx.x);
+            const occupied = st.heldMask == null || (st.heldMask & (1 << (index * arm.angularStep)));
+            const closure = occupied ? st.grip : 0.3 * st.grip;
+            const radius = H * (0.58 - 0.09 * closure);
+            const shaft = {
+              x1: basePx.x, y1: basePx.y,
+              x2: hand.x - radius * Math.cos(angle), y2: hand.y - radius * Math.sin(angle),
+              "stroke-linecap": "round",
+            };
             g.appendChild(svgEl("line", {
-              x1: basePx.x, y1: basePx.y, x2: hand.x, y2: hand.y,
-              stroke: "#050912", "stroke-width": 8, "stroke-linecap": "round", opacity: 0.55,
+              ...shaft, stroke: "#050912", "stroke-width": 8, opacity: 0.65,
             }));
             g.appendChild(svgEl("line", {
-              x1: basePx.x, y1: basePx.y, x2: hand.x, y2: hand.y,
-              stroke: arm.color, "stroke-width": 4.2, "stroke-linecap": "round",
+              ...shaft, stroke: arm.color, "stroke-width": 4.2,
             }));
-            const ang = Math.atan2(hand.y - basePx.y, hand.x - basePx.x);
-            const spread = st.grabbing ? 0.26 : 0.58;
-            for (const delta of [-spread, spread]) {
-              g.appendChild(svgEl("line", {
-                x1: hand.x, y1: hand.y,
-                x2: hand.x + Math.cos(ang + delta) * H * 0.30,
-                y2: hand.y + Math.sin(ang + delta) * H * 0.30,
-                stroke: arm.color, "stroke-width": 2.6, "stroke-linecap": "round",
+            const gap = 200 - 130 * closure;
+            g.appendChild(svgEl("circle", {
+              class: "gripper", cx: hand.x, cy: hand.y, r: radius, fill: "none",
+              stroke: arm.color, "stroke-width": occupied ? 3 : 2.2,
+              "stroke-opacity": occupied ? 1 : 0.65, "stroke-linecap": "round",
+              pathLength: 360, "stroke-dasharray": (360 - gap) + " " + gap,
+              transform: `rotate(${angle * 180 / Math.PI + gap / 2} ${hand.x} ${hand.y})`,
+            }));
+            if (st.action === "q" || st.action === "e") {
+              const turn = (st.action === "q" ? 60 : -60) * t;
+              g.appendChild(svgEl("circle", {
+                cx: hand.x, cy: hand.y, r: radius + 4, fill: "none",
+                stroke: arm.color, "stroke-width": 2.5, "stroke-linecap": "round",
+                pathLength: 360, "stroke-dasharray": "12 48",
+                transform: `rotate(${turn} ${hand.x} ${hand.y})`,
               }));
             }
-            g.appendChild(svgEl("circle", {
-              cx: hand.x, cy: hand.y, r: H * 0.12,
-              fill: st.grabbing ? arm.color : "#0b1424",
-              stroke: arm.color, "stroke-width": 2.2,
-            }));
           }
         }
 
@@ -621,7 +1023,8 @@
             "stroke-width": 3,
             "pointer-events": "none",
           });
-          label.textContent = arm.label + (st.actionBadge ? " " + st.actionBadge : "");
+          label.textContent = arm.label + (st.actionBadge ? " " + st.actionBadge : "") +
+            (st.heldMask === 0 && st.grip > 0.5 ? " empty" : "");
           g.appendChild(label);
         }
         const title = svgEl("title");
@@ -631,13 +1034,14 @@
           " rot=" + st.rotation.toFixed(2) +
           " len=" + st.length.toFixed(2) +
           (st.actionLabel ? " · " + st.actionLabel : "") +
-          (st.grabbing ? " · grabbing" : "");
+          (st.heldMask === 0 ? " · empty" : st.grabbing ? " · holding" : "");
         g.appendChild(title);
         armLayer.appendChild(g);
       }
     }
 
     function setScene(nextScene) {
+      transition = null;
       scene = nextScene;
       buildStatic();
       fitView();
@@ -673,5 +1077,5 @@
     };
   }
 
-  global.OMRenderer = { createRenderer, hexToRgba };
+  global.OMRenderer = { createRenderer, hexToRgba, buildTraceTransition, sampleTraceAtoms };
 })(typeof window !== "undefined" ? window : globalThis);

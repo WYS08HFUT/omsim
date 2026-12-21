@@ -249,6 +249,16 @@
     return pointsToPath(hexCorners(cx, cy, size), true);
   }
   function rotateOffset(offset, rotation) {
+    // Interpolate in the same 60-degree basis as the integer grid. A unit
+    // vector at angle a has axial coordinates (cos(a)-sin(a)/√3, 2sin(a)/√3).
+    if (Number.isFinite(rotation) && !Number.isInteger(rotation)) {
+      const angle = rotation * Math.PI / 3;
+      const c = Math.cos(angle), s = Math.sin(angle) / HEX_SQRT3;
+      return {
+        u: (c - s) * offset.u - 2 * s * offset.v,
+        v: 2 * s * offset.u + (c + s) * offset.v,
+      };
+    }
     const r = ((Number(rotation) || 0) % 6 + 6) % 6;
     const du = DIRECTIONS[r];
     const dv = DIRECTIONS[(r + 1) % 6];

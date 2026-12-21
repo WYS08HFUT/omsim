@@ -10,8 +10,8 @@ solver (`test/solver/`) and a JavaScript hex-board solution visualizer
 ## Quick start
 
 ```bash
-# Build the simulator, verifier library and test runner
-make omsim libverify.so run-tests
+# Build the simulator, verifier library, test runner and trace helper
+make omsim libverify.so run-tests omsim-trace
 
 # Run the bundled test suite
 ./run-tests
@@ -196,6 +196,14 @@ instruction tapes cycle by cycle.
 - Renders atoms/bonds, glyph footprints, tracks, input/output dashed zones,
   arms/grabbers/wheel atoms and history trails; hover shows axial coordinates
   and cell contents.
+- **Live object trace** uses the simulator's movement groups. A swing rotates
+  the molecule about the arm base and a pivot rotates it about the held atom.
+  Track and piston moves translate the entire group. Long solutions load in
+  consecutive windows of up to 1,200 cycles so playback never interpolates
+  across skipped instructions.
+- **Next atom move** plays one transfer and pauses. **Skip empty travel**
+  shortens continuous playback by skipping cycles when all grippers are
+  empty and the board is unchanged. The delivery count spans trace windows.
 - **Solution library** file loader with a hierarchical folder browser over
   `test/solution` (folder counts, breadcrumb + Up navigation, file metadata,
   grouped search results); production solutions are filtered out (3,699
@@ -203,14 +211,15 @@ instruction tapes cycle by cycle.
 - Playback controls: timeline `0 … cycles`, Play/Pause, Prev/Next, Reset,
   speed 1–6 cycles/s, keyboard shortcuts, zoom/pan, toggles for history /
   coordinates / tracks / labels.
-- Does not run full atom chemistry/collision simulation in the browser; it
-  visualizes the machine layout, static input/output molecule previews and arm
-  instruction kinematics.
+- The local server runs `omsim-trace` for chemistry and collisions. Without
+  the helper, the browser shows the arms and static input/output previews.
 
 ### Run
 
 ```bash
+make omsim-trace                 # rebuild after changes to trace.c
 cd test/UI
+npm test                         # check atom and gripper alignment
 npm run dev                      # or: node server.mjs --no-browser --port 8000
 # pick a solution in the Solution library panel
 ```
@@ -247,9 +256,8 @@ Additional scope notes for the added components:
 
 - `test/solver/` and `test/UI/` intentionally exclude production puzzles /
   solutions (`out-rep`, `pipe`, cabinet/vial production info).
-- The test UI currently visualizes layout and arm instruction kinematics, not
-  full board chemistry or output-dropping simulation (use `omsim` for exact
-  verification).
+- Use `omsim` for exact verification. The UI uses visual fades for input
+  refills and glyph changes between the simulator's snapshots.
 
 These lists should get shorter over time. Feel free to file GitHub issues for
 any other bugs you find.

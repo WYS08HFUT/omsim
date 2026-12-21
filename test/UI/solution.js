@@ -15,7 +15,6 @@
 
   const V = global.OMVisual;
   const HEX_SIZE = 38;
-  const SQRT3 = Math.sqrt(3);
   const ARM_NAMES = new Set(["arm1", "arm2", "arm3", "arm6", "piston", "baron", "ravari"]);
   const GLYPH_NAMES = new Set([
     "glyph-calcification", "glyph-life-and-death", "glyph-projection",
@@ -198,10 +197,8 @@
   }
 
   function armGrabberPixel(base, rotation, direction, length, hexSize) {
-    const angle = Math.PI / 180 * (30 + 60 * (rotation + direction));
-    const radius = length * SQRT3 * hexSize;
-    const bp = V.cellToPixel(base, hexSize);
-    return { x: bp.x + Math.cos(angle) * radius, y: bp.y + Math.sin(angle) * radius };
+    const offset = V.rotateOffset({ u: length, v: 0 }, rotation + direction);
+    return V.cellToPixel(V.axialAdd(base, offset), hexSize);
   }
 
   function armInfo(partName) {
@@ -229,41 +226,22 @@
 
   // -------------------------------------------------------- track motions
   function addTrackMotions(trackMotions, cells) {
-    if (!cells || !cells.length) return;
-    for (const c of cells) {
-      const key = cellKey(c);
-      if (!trackMotions.has(key)) {
-        trackMotions.set(key, { plus: { u: 0, v: 0 }, minus: { u: 0, v: 0 } });
-      }
+    if (!cells.length) return;
+    const first = cells[0], last = cells[cells.length - 1];
+    let endOverlapped = false;
+    // Match decode.c's reverse traversal. At a crossing, the first occurrence
+    // owns the outgoing step, including a zero-length step at a dead end.
+    for (let i = cells.length - 1; i >= 0; --i) {
+      const cell = cells[i], next = cells[i + 1] || cell;
+      const key = cellKey(cell);
+      if (!trackMotions.has(key)) trackMotions.set(key, {});
+      trackMotions.get(key).plus = V.axialSub(next, cell);
+      trackMotions.get(cellKey(next)).minus = V.axialSub(cell, next);
+      if (i < cells.length - 1 && key === cellKey(last)) endOverlapped = true;
     }
-    for (let i = 0; i < cells.length - 1; i++) {
-      const a = cells[i];
-      const b = cells[i + 1];
-      const ka = cellKey(a);
-      const kb = cellKey(b);
-      const plusA = { u: b.u - a.u, v: b.v - a.v };
-      const minusB = { u: a.u - b.u, v: a.v - b.v };
-      if (trackMotions.has(ka)) {
-        trackMotions.get(ka).plus = plusA;
-      }
-      if (trackMotions.has(kb)) {
-        trackMotions.get(kb).minus = minusB;
-      }
-    }
-    const n = cells.length;
-    if (n > 2) {
-      const first = cells[0];
-      const last = cells[n - 1];
-      const du = last.u - first.u;
-      const dv = last.v - first.v;
-      const isDir = V.DIRECTIONS.some((d) => d.u === du && d.v === dv);
-      if (isDir) {
-        const kf = cellKey(first);
-        const kl = cellKey(last);
-        trackMotions.get(kl).plus = { u: first.u - last.u, v: first.v - last.v };
-        trackMotions.get(kf).minus = { u: last.u - first.u, v: last.v - first.v };
-      }
-    }
+    const loop = cells.length > 2 && V.axialDistance(first, last) === 1;
+    trackMotions.get(cellKey(first)).minus = loop ? V.axialSub(last, first) : { u: 0, v: 0 };
+    if (loop && !endOverlapped) trackMotions.get(cellKey(last)).plus = V.axialSub(first, last);
   }
 
   // ----------------------------------------------------- arm instruction tapes
@@ -513,9 +491,10 @@
       if (part.name !== "track") continue;
       const cells = (part.trackHexes || []).map((h) => ({ u: part.u + h.u, v: part.v + h.v }));
       for (const c of cells) trackCellKeys.add(cellKey(c));
-      addTrackMotions(trackMotions, cells);
       tracks.push({ kind: "solution", label: "Track", points: cells, cells, part });
     }
+
+    for (let i = tracks.length - 1; i >= 0; --i) addTrackMotions(trackMotions, tracks[i].cells);
 
     // ---- glyphs -> stations ---------------------------------------------
     const stations = [];
@@ -751,10 +730,50 @@
     return events[best].state;
   }
 
+  // UI trace windows contain consecutive snapshots, including their start.
+  function traceFrameAt(trace, cycle) {
+    const frames = trace?.frames;
+    if (!frames?.length) return null;
+    const frame = frames[cycle - frames[0].cycle];
+    return frame?.cycle === cycle ? frame : null;
+  }
+
+  function nextAtomMove(trace, after) {
+    if (!trace?.frames.length) return null;
+    const frames = trace.frames;
+    for (let i = Math.max(1, after - frames[0].cycle + 1); i < frames.length; ++i) {
+      const f = frames[i];
+      // A pivot around a single atom does not displace that atom.
+      if (f.moves?.some(m => m.delta || m.atoms.some(([u, v]) => u !== m.center[0] || v !== m.center[1]))) {
+        return f.cycle;
+      }
+    }
+    return trace.followingMove > after ? trace.followingMove : null;
+  }
+
+  function skipEmptyTravel(trace, cycle) {
+    const start = traceFrameAt(trace, cycle);
+    if (!start?.grips || start.grips.some(Boolean)) return cycle;
+    // Leave time for the output highlight before skipping the return trip.
+    if (trace.outputs?.some(ev => ev.cycle === cycle)) return cycle;
+    // An empty arm passing over an atom is not a pickup. Retain every
+    // successful grab, drop, reaction, delivery and change to a bond.
+    for (let i = cycle - trace.frames[0].cycle + 1; i < trace.frames.length; ++i) {
+      const f = trace.frames[i];
+      if (f.cycle !== cycle + 1 || !f.grips || f.grips.some(Boolean) || f.moves?.length ||
+          f.delivered !== start.delivered || f.atoms.length !== start.atoms.length ||
+          f.atoms.some((a, j) => a.some((x, k) => x !== start.atoms[j][k])) ||
+          JSON.stringify(f.disjoint) !== JSON.stringify(start.disjoint)) break;
+      cycle = f.cycle;
+    }
+    return cycle;
+  }
+
   function getArmRenderStates(scene, frameIndex, t) {
     const maxC = scene.totalCycles || 0;
     const fi = Math.max(0, Math.min(maxC, Math.floor(frameIndex)));
     const tt = fi < maxC ? clamp01(t || 0) : 0;
+    const grips = traceFrameAt(scene.trace, fi + (tt > 0 ? 1 : 0))?.grips;
     const states = [];
     for (const arm of scene.arms || []) {
       const s0 = getArmStateAtFrame(arm, fi);
@@ -765,7 +784,9 @@
       if (diff < -3) diff += 6;
       const rotation = s0.rotation + diff * tt;
       const length = s0.length + (s1.length - s0.length) * tt;
-      const grabbing = tt < 0.5 ? s0.grabbing : s1.grabbing;
+      // Grab and release take effect before motion. Animate the jaws during
+      // this instruction without displacing anything at the gripper.
+      const grip = Number(s0.grabbing) + (Number(s1.grabbing) - Number(s0.grabbing)) * clamp01(tt * 3);
       const basePx = V.cellToPixel(base, scene.hexSize);
       const grabbers = [];
       if (!arm.isWheel) {
@@ -776,11 +797,8 @@
       const wheelAtoms = [];
       if (arm.isWheel) {
         for (let k = 0; k < 6; k++) {
-          const angle = Math.PI / 180 * (30 + 60 * (rotation + k));
-          const radius = length * SQRT3 * scene.hexSize;
           wheelAtoms.push({
-            x: basePx.x + Math.cos(angle) * radius,
-            y: basePx.y + Math.sin(angle) * radius,
+            ...armGrabberPixel(base, rotation, k, length, scene.hexSize),
             type: arm.wheelAtomTypes[k] || "salt",
           });
         }
@@ -795,7 +813,11 @@
         basePx,
         rotation,
         length,
-        grabbing,
+        // The instruction tape only tells us whether the jaws are closed.
+        // Each hand can independently hold an atom or have grabbed air.
+        heldMask: grips?.[arm.id] ?? null,
+        grabbing: grips ? !!grips[arm.id] : grip >= 0.5,
+        grip,
         grabbers,
         wheelAtoms,
         action,
@@ -806,28 +828,43 @@
     return states;
   }
 
+  function getArmInstructionAt(scene, arm, cycleIndex) {
+    if (!scene || !arm || cycleIndex == null || cycleIndex < 0) return "";
+    return armInstructionAt(arm, cycleIndex, scene.tapePeriod);
+  }
+
   function getCycleActions(scene, cycleIndex) {
     const acts = [];
     if (!scene || cycleIndex == null || cycleIndex < 0 || cycleIndex >= (scene.totalCycles || 0)) return acts;
+    const before = traceFrameAt(scene.trace, cycleIndex)?.grips;
+    const after = traceFrameAt(scene.trace, cycleIndex + 1)?.grips;
     for (const arm of scene.arms || []) {
       const ch = armInstructionAt(arm, cycleIndex, scene.tapePeriod);
       if (!ch) continue;
+      let label = ACTION_TEXT[ch] || ch;
+      if (after && !arm.isWheel) {
+        const held = after[arm.id];
+        if (ch === "f") label = held ? "grabbed" : "empty grab";
+        else if (ch === "r" && before) label = before[arm.id] ? "released" : "open empty jaws";
+        else if (ch !== "r") label += held ? " · carrying" : " · empty";
+      }
       acts.push({
         arm,
         internal: ch,
-        label: ACTION_TEXT[ch] || ch,
+        label,
         badge: ACTION_BADGE[ch] || ch,
       });
     }
     return acts;
   }
 
-  function getArmHistorySegments(scene, frameIndex, t, maxAge) {
+  function getArmHistorySegments(scene, frameIndex, t, maxAge, currentStates) {
     const segs = [];
     const maxC = scene.totalCycles || 0;
     const fi = Math.max(0, Math.min(maxC, Math.floor(frameIndex)));
     const ageLimit = maxAge || 6;
     const tt = fi < maxC ? clamp01(t || 0) : 0;
+    if (tt > 0 && !currentStates) currentStates = getArmRenderStates(scene, fi, tt);
     for (const arm of scene.arms || []) {
       let prev = null;
       for (let k = Math.max(0, fi - ageLimit); k <= fi; k++) {
@@ -851,8 +888,7 @@
         prev = cur;
       }
       if (tt > 0 && fi < maxC) {
-        const curStates = getArmRenderStates(scene, fi, tt);
-        const st = curStates.find((x) => x.arm.id === arm.id);
+        const st = currentStates[arm.id];
         if (st && prev) {
           if (Math.hypot(st.basePx.x - prev.bp.x, st.basePx.y - prev.bp.y) > 2) {
             segs.push({ x1: prev.bp.x, y1: prev.bp.y, x2: st.basePx.x, y2: st.basePx.y, opacity: 0.26, color: arm.color });
@@ -911,7 +947,11 @@
     isProduction,
     buildScene,
     getArmStateAtFrame,
+    traceFrameAt,
+    nextAtomMove,
+    skipEmptyTravel,
     getArmRenderStates,
+    getArmInstructionAt,
     getCycleActions,
     getArmHistorySegments,
     describeCell,
