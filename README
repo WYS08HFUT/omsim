@@ -1,39 +1,277 @@
-to use, try
+# omsim — Opus Magnum simulator / verifier + solver reference + visualizer
 
-  make run-tests && ./run-tests
+`omsim` is a headless C simulator and verifier for [Opus Magnum](http://www.zachtronics.com/opus-magnum/)
+`.puzzle` and `.solution` files, together with test data, a reference C#
+solver (`test/solver/`) and a JavaScript hex-board solution visualizer
+(`test/UI/`).
 
-to run some tests, or
+---
 
-  make omsim && ./omsim <path to .puzzle> <path to .solution>
+## Quick start
 
-to simulate a particular solution. also,
+```bash
+# Build the simulator, verifier library and test runner
+make omsim libverify.so run-tests
 
-  make libverify.so
+# Run the bundled test suite
+./run-tests
 
-builds a shared library with an API designed for bots to use (see verifier.h for
-documentation).
+# Simulate / verify one solution for a puzzle
+./omsim -p test/puzzle/campaign/ch1-and-prologue/P010.puzzle \
+           "test/solution/jinyou-archive/101_Refined Gold_B_AC_60G_178C_6A_30I_5P.solution"
+```
 
-the following aren't implemented yet:
+Typical `omsim` output is a compact metrics string, e.g. `60g/30i@0 178c/6a@V`
+(cost / instructions / cycles / area / validity marker).
+
+---
+
+## Repository layout
+
+```text
+omsim/
+├── Makefile
+├── main.c                 # CLI entry point
+├── parse.c / parse.h      # .puzzle (v3) and .solution (v7) binary parsers
+├── decode.c / decode.h    # decode solutions, arm tapes, tracks, conduits
+├── sim.c / sim.h          # simulation core, glyph footprints, collision checks
+├── steady-state.c/.h      # steady-state / infinite production support
+├── collision.c/.h         # collision geometry helpers
+├── verifier.c / verifier.h# verification API (also built as libverify.so)
+├── run-tests.c            # test harness for test/solution/*
+├── test/
+│   ├── puzzle/            # official .puzzle fixtures by edition/category
+│   ├── solution/          # official/community .solution fixtures
+│   ├── not-working-yet/   # known-broken edge cases
+│   ├── solver/            # OpusSolver reference copy (C# / .NET 8)
+│   └── UI/                # JavaScript hex-board solution visualizer
+└── test-against-leaderboard.py
+```
+
+---
+
+## Simulator and verifier (C)
+
+### Building
+
+```bash
+make omsim          # CLI simulator
+make libverify.so   # shared verifier library for bots (see verifier.h)
+make run-tests      # test runner
+make clean
+```
+
+### Using the CLI
+
+```bash
+# Verify a solution against a puzzle
+./omsim -p <puzzle.puzzle> <solution.solution>
+
+# Request specific metrics (see verifier.c for supported metric names)
+./omsim -p <puzzle.puzzle> <solution.solution> -m cost -m cycles -m area -m instructions
+
+# Print output intervals
+./omsim -p <puzzle.puzzle> <solution.solution> -i
+
+# Steady-state / production simulation
+./omsim -p <puzzle.puzzle> <solution.solution> -s
+
+# Verify all solutions in a folder against matching puzzles
+./omsim -f test/puzzle <solutions...>
+```
+
+`verifier.h` documents the C ABI exported by `libverify.so`
+(`verifier_create_from_bytes`, `verifier_evaluate_metric`,
+`verifier_error_*`, output interval functions, etc.).
+
+### Test suite
+
+```bash
+make run-tests && ./run-tests
+```
+
+`run-tests` loads every `.puzzle` under `test/puzzle`, matches solutions by the
+puzzle filename stem recorded in each `.solution`, decodes/simulates them and
+checks reported cycles, area, cost and instruction counts.
+
+---
+
+## Reference solver: `test/solver/` (OpusSolver copy)
+
+`test/solver/` contains a reference copy of
+[gtw123/OpusSolver](https://github.com/gtw123/OpusSolver) (commit `fdedd3f`) —
+a staged solver written in **C# / .NET 8** using **lp_solve** for the integer
+recipe model and **omsim `libverify`** for validation. See
+`test/solver/SOURCE.md` for the full file-to-stage mapping.
+
+### Staged pipeline
+
+1. **Recipe**: `OpusSolver/Solver/RecipeGenerator.cs`, `RecipeBuilder.cs`,
+   `Recipe.cs`, `Reaction.cs`, `LPSolve/LinearProgram.cs` — build element-balance
+   linear equations, solve integer LP with lp_solve, retry scales / relax
+   constraints to allow waste.
+2. **Processing order**: `SolutionPlan.cs`, solution parameter files, and the
+   Standard / LowCost `MoleculeDisassemblerFactory.cs` /
+   `MoleculeAssemblerFactory.cs` factories.
+3. **Execution flow**: `ElementPipeline.cs`, `ElementGenerator.cs`,
+   `ElementGenerators/*`, `CommandSequence.cs`, `Command.cs` — dry-run the
+   element pipeline and determine atom consumption/generation order.
+4. **Arm programming**: `AtomGenerator.cs`, Standard / LowCost
+   `SolutionBuilder.cs`, LowCost `ArmController.cs` + `ArmPathFinder.cs`
+   (modified A*), `GridState.cs`, `RotationalCollisionDetector.cs`,
+   `TrackPathBuilder.cs`, buffers and collision avoidance.
+5. **Output & verify**: `IO/SolutionWriter.cs`, `Solution/*`,
+   `GeneratedSolution.cs`, `SolutionVerifier/` (calls omsim `libverify`).
+
+### Building and running without Visual Studio (Linux / dotnet CLI)
+
+The copy includes cross-platform patches and Linux native libraries, and runs
+with the plain `.NET 8` CLI (no Visual Studio or `.sln` needed):
+
+- `ThirdParty/lp_solve-linux/liblpsolve55.so`
+- `ThirdParty/omsim-linux/libverify.so`
+- `build.sh` / `solve.sh` / `verify.sh` (all locate `.NET 8` via
+  `DOTNET=/path/to/dotnet`, `~/.dotnet8/dotnet`, `~/.dotnet/dotnet`,
+  `/usr/share/dotnet/dotnet`, or `dotnet` on `PATH`)
+
+```bash
+cd test/solver
+
+# Build OpusSolver + SolutionVerifier into bin/Release using dotnet CLI
+./build.sh
+
+# Solve one or more puzzles (generated .solution files are verified automatically)
+./solve.sh ../puzzle/campaign/ch1-and-prologue/P010.puzzle \
+  --solver standard --output /tmp/out --report /tmp/out/report.csv
+
+# Independently verify a generated solution via SolutionVerifier (omsim libverify)
+./verify.sh ../puzzle/campaign/ch1-and-prologue/P010.puzzle /tmp/out/P010_Standard.solution
+
+# Or verify directly with the omsim CLI
+../../omsim -p ../puzzle/campaign/ch1-and-prologue/P010.puzzle /tmp/out/P010_Standard.solution
+```
+
+Available solver options include `--solver standard|lowcost`, `--optimize`,
+`--output`, `--report`, `--exclude`, `--maxparallelverifiers`; `--analyze`
+prints recipes/reactions for a puzzle. `standard` aims for broad coverage while
+`lowcost` produces cheaper (but more restricted) solutions.
+
+### Verified results (2026-12-21, Linux + .NET 8.0.428 CLI)
+
+- `standard` solver: **9/9** campaign `ch1-and-prologue` puzzles (`P007`–`P015`)
+  solved; every generated solution passed automatic `SolutionVerifier`
+  verification (omsim `libverify`).
+  - P009: cost 145, cycles 65, area 36, instructions 36
+  - P010: cost 120, cycles 146, area 29, instructions 56
+  - P015: cost 710, cycles 657, area 163, instructions 520
+- `lowcost` solver: P009 solved and verified (cost 55, cycles 127, area 29,
+  instructions 22); P015 reports the expected lowcost limitation (multiple
+  complex reagents).
+- Independent checks: `SolutionVerifier --batch` returned
+  `SUCCESS: <cost>/<cycles>/<area>/<instructions>` for all 9, and `omsim` CLI
+  accepted them (e.g. P010 → `120g/56i@0 146c/29a@V`).
+
+Solver limitations (see `test/solver/README.md`): no production puzzles, and
+the lowcost solver cannot handle some puzzle categories (repeating molecules,
+multiple large reagents, etc.). Original OpusSolver license is in
+`test/solver/LICENSE.txt`.
+
+---
+
+## Solution visualizer: `test/UI/`
+
+`test/UI/` is a dependency-free **JavaScript + Node static server** visualizer
+for official `.puzzle` / `.solution` files only (no JSON recipe-plan format).
+It renders non-production solutions on an axial hex grid and plays back arm
+instruction tapes cycle by cycle.
+
+### Features
+
+- Parses `.solution` v7 parts (glyphs, inputs/outputs, tracks, arms, piston,
+  `baron`/`ravari` wheels), matches the `.puzzle` by the solution's puzzle
+  filename stem and maps input/output molecules using puzzle atom `(u, v)`
+  coordinates.
+- Decodes arm tapes (`R/r`, `P/p`, `G/g`, `E/e`, `A/a`, `O`, `B`, `C` repeat,
+  `X` reset) and precomputes per-cycle kinematics with smooth interpolation.
+- Renders atoms/bonds, glyph footprints, tracks, input/output dashed zones,
+  arms/grabbers/wheel atoms and history trails; hover shows axial coordinates
+  and cell contents.
+- **Solution library** file loader with a hierarchical folder browser over
+  `test/solution` (folder counts, breadcrumb + Up navigation, file metadata,
+  grouped search results); production solutions are filtered out (3,699
+  non-production solutions in this snapshot).
+- Playback controls: timeline `0 … cycles`, Play/Pause, Prev/Next, Reset,
+  speed 1–6 cycles/s, keyboard shortcuts, zoom/pan, toggles for history /
+  coordinates / tracks / labels.
+- Does not run full atom chemistry/collision simulation in the browser; it
+  visualizes the machine layout, static input/output molecule previews and arm
+  instruction kinematics.
+
+### Run
+
+```bash
+cd test/UI
+npm run dev                      # or: node server.mjs --no-browser --port 8000
+# pick a solution in the Solution library panel
+```
+
+```bash
+# Load a specific solution directly (puzzle matched automatically from test/puzzle)
+node server.mjs --solution ../solution/jinyou-archive/102_Face\ Powder_R_I5_50G_184C_15A_5I_5P.solution
+
+# Optional explicit puzzle override
+node server.mjs --solution ../solution/.../file.solution --puzzle ../puzzle/.../P009.puzzle
+
+# Export standalone HTML with embedded solution + puzzle data
+node server.mjs --solution ../solution/.../file.solution --export-html ../solution_view.html
+```
+
+Server endpoints: `/api/solutions` (non-production solution list),
+`/api/solution?path=<relative path under test/solution>`, and `/payload.json`
+(currently loaded solution). See `test/UI/README.md` for details.
+
+---
+
+## Known limitations and issues
+
+The following aren't implemented yet:
+
 - "spooky action at a distance" via conduit cloning
 
-the following issues are known:
+The following issues are known:
+
 - track reset is different from the game in certain situations (see
-  test/not-working-yet/overlapping-track-reset)
+  `test/not-working-yet/overlapping-track-reset`)
 
-these lists should get shorter over time. feel free to file github issues for
-any other bugs you find!
+Additional scope notes for the added components:
 
-thanks to:
+- `test/solver/` and `test/UI/` intentionally exclude production puzzles /
+  solutions (`out-rep`, `pipe`, cabinet/vial production info).
+- The test UI currently visualizes layout and arm instruction kinematics, not
+  full board chemistry or output-dropping simulation (use `omsim` for exact
+  verification).
+
+These lists should get shorter over time. Feel free to file GitHub issues for
+any other bugs you find.
+
+---
+
+## Thanks
+
 - grimy for documentation on sub-cycle ordering
-  (at https://github.com/Grimy/om_overlap/blob/master/README.md)
+  (at <https://github.com/Grimy/om_overlap/blob/master/README.md>)
 - luna for documentation on collision detection
-  (at https://gist.github.com/l-Luna/22a2595755f11d2acf0409f755cea9bb)
-- jinyou for the solution archive
-  (at http://jinyou.byethost5.com/)
-- rebix and brothermojo for transcribing the in-game puzzles into .puzzle files
-  (see test/solutions folder)
+  (at <https://gist.github.com/l-Luna/22a2595755f11d2acf0409f755cea9bb>)
+- jinyou for the solution archive (at <http://jinyou.byethost5.com/>)
+- rebix and brothermojo for transcribing the in-game puzzles into `.puzzle`
+  files (see `test/solution` folder)
 - kotritrona for the puzzle editor
-  (at https://kotritrona.github.io/opusmagnum-puzzle-editor/ompuzzle.html)
+  (at <https://kotritrona.github.io/opusmagnum-puzzle-editor/ompuzzle.html>)
 - f43nd1r for omsp, which was helpful for understanding solution/puzzle files
-  (at https://github.com/F43nd1r/omsp)
+  (at <https://github.com/F43nd1r/omsp>)
 - syx for gathering data on production cabinet geometry
+- gtw123 for OpusSolver, the staged solver reference copied into
+  `test/solver/` (at <https://github.com/gtw123/OpusSolver>)
+
+License: `this software belongs to a future without copyright. please use it
+however you'd like.` (see `COPYING`).

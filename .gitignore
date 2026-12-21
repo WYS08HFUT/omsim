@@ -1,0 +1,58 @@
+# ---------------------------------------------------------------------------
+# omsim build outputs (Makefile)
+# ---------------------------------------------------------------------------
+/omsim
+/libverify.so
+/libverify.dll
+/libverify.wasm
+/run-tests
+/llvm-fuzz
+*.o
+*.a
+*.dSYM/
+
+# ---------------------------------------------------------------------------
+# Solver (.NET) build / process outputs
+# ---------------------------------------------------------------------------
+/test/solver/bin/
+/test/solver/obj/
+/test/solver/**/bin/
+/test/solver/**/obj/
+/test/solver/**/log/
+/test/solver/log/
+/test/solver/**/TestResults/
+/test/solver/.vs/
+/test/solver/**/*.user
+/test/solver/**/launchSettings.json
+/test/solver/Working/
+/test/solver/report.csv
+/test/solver/*.solution
+*.log
+
+# ---------------------------------------------------------------------------
+# UI / Node process outputs
+# ---------------------------------------------------------------------------
+/test/UI/node_modules/
+/test/UI/dist/
+/test/UI/.cache/
+package-lock.json
+npm-debug.log*
+
+# ---------------------------------------------------------------------------
+# Python / editor / OS process files
+# ---------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

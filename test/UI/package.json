@@ -1,0 +1,12 @@
+{
+  "name": "opus-magnum-solution-visualizer",
+  "version": "2.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Hex-grid visualizer for omsim official .puzzle/.solution files (non-production puzzles)",
+  "scripts": {
+    "dev": "node server.mjs",
+    "start": "node server.mjs",
+    "build": "node server.mjs --export-html dist/solution.html"
+  }
+}

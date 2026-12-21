@@ -1,0 +1,11 @@
+.vs/
+Debug/
+Release/
+Bin/
+Obj/
+/test/solutions
+*.csproj.user
+**/launchSettings.json
+bin/
+obj/
+log/

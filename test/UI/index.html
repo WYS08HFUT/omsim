@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Opus Magnum · Solution Hex Visualizer</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="app-shell">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">⬡</div>
+      <div>
+        <h1>Opus Magnum <span class="sep">·</span> Solution Hex Visualizer</h1>
+        <div class="subtitle" id="meta-line">Loading solution…</div>
+      </div>
+    </div>
+    <div class="header-actions">
+      <label class="file-btn secondary" title="Load an omsim .solution file (non-production puzzles)">
+        Load .solution
+        <input id="solution-input" type="file" accept=".solution,application/octet-stream">
+      </label>
+      <label class="file-btn secondary" title="Load the matching .puzzle file to map molecule coordinates">
+        Load .puzzle
+        <input id="puzzle-input" type="file" accept=".puzzle,application/octet-stream">
+      </label>
+    </div>
+  </header>
+
+  <div id="message-banner" class="banner hidden"></div>
+
+  <section class="card summary-strip">
+    <div class="summary-grid">
+      <div class="summary-item">
+        <span class="label">Puzzle</span>
+        <span class="value" id="puzzle-name">—</span>
+      </div>
+      <div class="summary-item">
+        <span class="label">Mode</span>
+        <span class="value"><span id="method-badge" class="badge">solution</span></span>
+      </div>
+      <div class="summary-item">
+        <span class="label">Outputs</span>
+        <span class="value mono" id="target-text">—</span>
+      </div>
+      <div class="summary-item">
+        <span class="label">Parts</span>
+        <span class="value" id="glyph-steps">—</span>
+      </div>
+      <div class="summary-item">
+        <span class="label">Instructions</span>
+        <span class="value" id="total-actions">—</span>
+      </div>
+      <div class="summary-item">
+        <span class="label">Solution metrics</span>
+        <span class="value" id="optimizer-summary">—</span>
+      </div>
+    </div>
+    <div class="chips-row" id="glyph-chips"></div>
+  </section>
+
+  <main class="workspace">
+    <section class="card board-card">
+      <div class="board-head">
+        <div class="board-head-text">
+          <div class="eyebrow" id="step-index">Initial state</div>
+          <h2 id="step-title">No solution loaded</h2>
+          <div class="step-detail" id="step-detail"></div>
+        </div>
+        <div class="board-badges" id="step-badges"></div>
+      </div>
+
+      <div class="board-shell">
+        <div id="board" class="board"></div>
+        <div class="board-toolbar">
+          <div class="zoom-group">
+            <button id="zoom-out" type="button" title="Zoom out">−</button>
+            <button id="zoom-in" type="button" title="Zoom in">+</button>
+            <button id="fit-view" type="button" title="Fit layout to view">Fit</button>
+          </div>
+          <label class="toggle" title="Show semi-transparent arm history trails"><input id="toggle-history" type="checkbox" checked> History</label>
+          <label class="toggle" title="Show axial (u, v) coordinates on hexes"><input id="toggle-coords" type="checkbox"> Coords</label>
+          <label class="toggle" title="Show transport track cells and polylines"><input id="toggle-tracks" type="checkbox" checked> Tracks</label>
+          <label class="toggle" title="Show glyph text labels, atom names and arm labels"><input id="toggle-labels" type="checkbox" checked> Labels</label>
+        </div>
+        <div class="coord-readout" id="coord-readout">Hover the grid to read axial coordinates</div>
+      </div>
+
+      <div class="playback-controls">
+        <div class="btn-row">
+          <button id="prev-btn" type="button" title="Previous cycle (←)">◀ Prev</button>
+          <button id="play-btn" type="button" class="primary" title="Play / Pause (Space)">▶ Play</button>
+          <button id="next-btn" type="button" title="Next cycle (→)">Next ▶</button>
+          <button id="reset-btn" type="button" title="Reset (Home)">↺ Reset</button>
+        </div>
+        <div class="timeline-row">
+          <input id="timeline" type="range" min="0" max="0" value="0" step="1">
+          <span id="step-label">0 / 0 cycles</span>
+        </div>
+        <div class="speed-row">
+          <label for="speed">Speed</label>
+          <input id="speed" type="range" min="1" max="6" value="2" step="1">
+          <span id="speed-label">2 cycles/s</span>
+        </div>
+      </div>
+
+      <div class="legend" id="legend">
+        <div class="legend-item"><span class="swatch atom-swatch"></span>Atom (color + type label)</div>
+        <div class="legend-item"><span class="swatch bond-swatch"></span>Atom bond</div>
+        <div class="legend-item"><span class="swatch arm-swatch"></span>Arm (joint + segment + grabber)</div>
+        <div class="legend-item"><span class="swatch glyph-swatch"></span>Glyph (hex footprint + label)</div>
+        <div class="legend-item"><span class="swatch track-swatch"></span>Track cells / polyline</div>
+        <div class="legend-item"><span class="swatch io-swatch"></span>Input / Output zone (dashed)</div>
+        <div class="legend-item"><span class="swatch history-swatch"></span>History (translucent line)</div>
+      </div>
+    </section>
+
+    <aside class="side-column">
+      <section class="card panel solution-library hidden" id="solution-library">
+        <div class="section-head small-head">
+          <h2>Solution library</h2>
+          <span class="muted" id="solution-count"></span>
+        </div>
+        <input id="solution-search" type="text" placeholder="Search all folders: path / puzzle / name…">
+        <div class="folder-toolbar">
+          <button id="folder-up" type="button" title="Go to parent folder">↑ Up</button>
+          <div id="folder-breadcrumb" class="breadcrumb"></div>
+        </div>
+        <div id="file-list" class="file-list" role="listbox" aria-label="Solution folder browser"></div>
+        <div id="solution-selected" class="selected-file muted">Select a solution file</div>
+        <button id="solution-load-btn" class="primary" type="button" disabled>Load selected solution</button>
+        <div class="small-note muted" id="solution-note">Non-production solutions from omsim/test/solution</div>
+      </section>
+
+      <section class="card panel" id="solution-panel">
+        <div class="section-head small-head">
+          <h2>Solution details</h2>
+        </div>
+        <div class="kv" id="solution-details"></div>
+      </section>
+
+      <section class="card panel transition-panel">
+        <div class="section-head small-head">
+          <h2 id="transition-heading">Current cycle</h2>
+          <span class="muted" id="transition-count"></span>
+        </div>
+        <div class="transition-strip" id="transition-strip"></div>
+      </section>
+
+      <section class="card panel steps-panel">
+        <div class="section-head small-head">
+          <h2 id="steps-heading">Solution parts</h2>
+          <span class="muted" id="step-count-label"></span>
+        </div>
+        <div class="step-list" id="step-list"></div>
+      </section>
+
+      <section class="card panel optimizer-card">
+        <div class="section-head small-head">
+          <h2>Solution metrics</h2>
+          <span class="muted" id="reaction-count"></span>
+        </div>
+        <div id="optimizer-panels" class="optimizer-panels"></div>
+      </section>
+    </aside>
+  </main>
+
+  <footer class="footer muted">
+    Official <code>.puzzle</code> / <code>.solution</code> visualizer for <code>omsim/test/solution</code> (non-production puzzles).
+  </footer>
+</div>
+
+<script src="molecule.js"></script>
+<script src="solution.js"></script>
+<script src="renderer.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
